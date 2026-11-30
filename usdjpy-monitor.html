@@ -872,6 +872,15 @@ async function td(path, params){
 }
 const toBar = v => ({t:v.datetime, o:+v.open, h:+v.high, l:+v.low, c:+v.close});
 
+// 直近3本以内に短期線が長期線を抜けたか（1=ゴールデン, -1=デッド, 0=なし）
+function crossOf(closes, a, b){
+  const diff = k => { const c = closes.slice(0, closes.length-k); const x = sma(c,a), y = sma(c,b); return (x==null||y==null) ? null : x - y; };
+  const now = diff(0), before = diff(3);
+  if(now==null || before==null) return 0;
+  if(before <= 0 && now > 0) return 1;
+  if(before >= 0 && now < 0) return -1;
+  return 0;
+}
 async function loadDaily(){
   const j = await td("time_series", {symbol:"USD/JPY", interval:"1day", outputsize:"260"});
   let bars = (j.values||[]).map(toBar).reverse();
@@ -881,6 +890,8 @@ async function loadDaily(){
   return {
     atr: wilderATR(bars.slice(-120)), adx: wilderADX(bars.slice(-120)),
     ma20: sma(closes,20), ma200: sma(closes,200), bb: bollinger(closes),
+    ma50: sma(closes,50), ma50Prev: sma(closes.slice(0,-5),50),
+    cross2050: crossOf(closes,20,50), cross50200: crossOf(closes,50,200),
     dailyDate: todayUTC
   };
 }
@@ -892,7 +903,9 @@ async function loadHourly(){
   let prev = [], from = st;
   for(let i=0;i<4 && !prev.length;i++){ prev = bars.filter(b => b.ms >= from-24*H && b.ms < from); from -= 24*H; }
   const agg = a => a.length ? {o:a[0].o, h:Math.max(...a.map(b=>b.h)), l:Math.min(...a.map(b=>b.l)), c:a[a.length-1].c} : null;
-  return {today:agg(today), prev:agg(prev), dayStart:st, last: bars.length ? bars[bars.length-1].c : null};
+  const hc = bars.map(b=>b.c);
+  return {today:agg(today), prev:agg(prev), dayStart:st, last: bars.length ? bars[bars.length-1].c : null,
+    h1ma50: sma(hc,50), h1ma50Prev: sma(hc.slice(0,-5),50)};
 }
 async function loadPrice(){
   const j = await td("price", {symbol:"USD/JPY"});
@@ -907,8 +920,9 @@ async function loadPrice(){
 
 async function refreshAll(){
   setStatus("価格データを取得しています…");
-  const needDaily = !R || !R.atr || R.dailyDate !== new Date().toISOString().slice(0,10);
-  const d = needDaily ? await loadDaily() : {atr:R.atr, adx:R.adx, ma20:R.ma20, ma200:R.ma200, bb:R.bb, dailyDate:R.dailyDate};
+  const needDaily = !R || !R.atr || R.ma50 === undefined || R.dailyDate !== new Date().toISOString().slice(0,10);
+  const d = needDaily ? await loadDaily() : {atr:R.atr, adx:R.adx, ma20:R.ma20, ma200:R.ma200, bb:R.bb, dailyDate:R.dailyDate,
+    ma50:R.ma50, ma50Prev:R.ma50Prev, cross2050:R.cross2050, cross50200:R.cross50200};
   const h = await loadHourly();
   R = {...d, ...h, source:"twelve", updated:Date.now()};
   if(!h.today && h.last) R.today = {o:h.last, h:h.last, l:h.last, c:h.last};
@@ -928,7 +942,7 @@ $("rClaude").onclick = async () => {
       tools:[{type:"web_search_20250305", name:"web_search", max_uses:5}],
       system:"為替データの調査係。検索で確認できた数値だけを使い、不明はnull。JSONのみ出力。",
       messages:[{role:"user", content:`現在 ${new Date().toLocaleString("ja-JP",{timeZone:"Asia/Tokyo"})}（日本時間）。ドル円について次を検索で調べ、JSONだけを返してください（コードブロック不可）。
-{"price":現在値,"prevHigh":前営業日高値,"prevLow":前営業日安値,"prevClose":前営業日終値,"todayHigh":本日高値,"todayLow":本日安値,"todayOpen":本日始値,"atr":日足ATR14（円単位。84pipsなら0.84）,"adx":日足ADX14,"ma20":20日移動平均,"ma200":200日移動平均}`}]};
+{"price":現在値,"prevHigh":前営業日高値,"prevLow":前営業日安値,"prevClose":前営業日終値,"todayHigh":本日高値,"todayLow":本日安値,"todayOpen":本日始値,"atr":日足ATR14（円単位。84pipsなら0.84）,"adx":日足ADX14,"ma20":20日移動平均,"ma50":50日移動平均,"ma200":200日移動平均}`}]};
     let blocks = [], messages = body.messages;
     for(let i=0;i<4;i++){
       const res = await fetch("https://api.anthropic.com/v1/messages", {method:"POST",
@@ -947,7 +961,7 @@ $("rClaude").onclick = async () => {
     if(!o.prevHigh || !o.prevLow || !o.atr) throw new Error("必要な数値（前日高安・ATR）が見つかりませんでした。");
     const atr = o.atr > 5 ? o.atr/100 : o.atr;   // pipsで返ってきた場合の補正
     const p = o.price || o.prevClose;
-    R = {atr, adx:o.adx??null, ma20:o.ma20??null, ma200:o.ma200??null, bb:null,
+    R = {atr, adx:o.adx??null, ma20:o.ma20??null, ma50:o.ma50??null, ma50Prev:null, cross2050:0, cross50200:0, ma200:o.ma200??null, bb:null,
       prev:{o:null, h:o.prevHigh, l:o.prevLow, c:o.prevClose ?? p},
       today:{o:o.todayOpen ?? p, h:o.todayHigh ?? p, l:o.todayLow ?? p, c:p},
       dayStart:dayStart(Date.now()), source:"claude", updated:Date.now(), dailyDate:new Date().toISOString().slice(0,10)};
@@ -988,6 +1002,27 @@ function judge(now){
     if(R.adx < 20) add("ok", `日足ADX ${R.adx.toFixed(1)}：トレンドが弱く、レンジ向きの地合いです。`);
     else if(R.adx < 25) add("care", `日足ADX ${R.adx.toFixed(1)}：トレンドが出始めています。検討帯を広めに見てください。`);
     else add("stop", `日足ADX ${R.adx.toFixed(1)}：トレンドが強い状態です。逆張りは不利になりやすい日です。`);
+  }
+  // 50MA（日足）
+  if(R.ma50 != null){
+    const d = P.price - R.ma50, side = d >= 0 ? "上" : "下", gap = Math.round(Math.abs(d)*100);
+    const slope = R.ma50Prev != null ? (R.ma50 - R.ma50Prev) / P.atr : 0;
+    const dir = slope > 0.25 ? "上向き" : slope < -0.25 ? "下向き" : "横ばい";
+    if(Math.abs(d) <= P.atr*0.3) add("care", `日足50MA（${f2(R.ma50)}）のすぐ近く（${gap}銭）です。反発・抵抗の候補ですが、抜けると勢いがつきやすい水準です。`);
+    if(dir === "横ばい") add("ok", `日足50MAは横ばいで、価格はその${side}（${gap}銭）。中期の方向感がなく、レンジ向きです。`);
+    else if(dir === "上向き" && d > 0) add("care", `日足50MAは上向きで、価格はその上（${gap}銭）：上昇基調です。下限の買いを優先し、上限の売りは小さめ・早めの利確に。`);
+    else if(dir === "下向き" && d < 0) add("care", `日足50MAは下向きで、価格はその下（${gap}銭）：下降基調です。上限の売りを優先し、下限の買いは小さめ・早めの利確に。`);
+    else add("care", `日足50MAは${dir}ですが、価格はその${side}（${gap}銭）にあります。基調の転換点の可能性があり、方向が定まりにくい局面です。`);
+  }
+  if(R.cross2050 === 1) add("care", "直近3日以内に20日線が50日線を上抜け（ゴールデンクロス）。上方向に傾きやすく、上限の売りは慎重に。");
+  if(R.cross2050 === -1) add("care", "直近3日以内に20日線が50日線を下抜け（デッドクロス）。下方向に傾きやすく、下限の買いは慎重に。");
+  if(R.cross50200 === 1) add("care", "直近3日以内に50日線が200日線を上抜け（ゴールデンクロス）。中長期の上昇転換サインとして注目されやすい局面です。");
+  if(R.cross50200 === -1) add("care", "直近3日以内に50日線が200日線を下抜け（デッドクロス）。中長期の下落転換サインとして注目されやすい局面です。");
+  // 50MA（1時間足）
+  if(R.h1ma50 != null && R.h1ma50Prev != null){
+    const hs = (R.h1ma50 - R.h1ma50Prev) / P.atr, hd = P.price - R.h1ma50;
+    if(hs > 0.15 && hd > 0) add("care", `1時間足50MA（${f2(R.h1ma50)}）は上向きで価格はその上。短期は上方向の流れなので、上限の売りは引き付けてから。`);
+    else if(hs < -0.15 && hd < 0) add("care", `1時間足50MA（${f2(R.h1ma50)}）は下向きで価格はその下。短期は下方向の流れなので、下限の買いは引き付けてから。`);
   }
   // 値幅の消化
   const ratio = P.used / P.atr;
@@ -1060,6 +1095,10 @@ function render(){
   const st = [];
   st.push(`本日 高${f2(P.today.h)} 安${f2(P.today.l)}`);
   if(R.prev) st.push(`前日 高${f2(R.prev.h)} 安${f2(R.prev.l)}`);
+  const arrow = (a, b) => (a==null||b==null) ? "" : ((a-b)/P.atr > 0.25 ? " ↗" : (a-b)/P.atr < -0.25 ? " ↘" : " →");
+  if(R.ma50 != null) st.push(`50日線 ${f2(R.ma50)}${arrow(R.ma50, R.ma50Prev)}`);
+  const harrow = (R.h1ma50==null||R.h1ma50Prev==null) ? "" : ((R.h1ma50-R.h1ma50Prev)/P.atr > 0.15 ? " ↗" : (R.h1ma50-R.h1ma50Prev)/P.atr < -0.15 ? " ↘" : " →");
+  if(R.h1ma50 != null) st.push(`1h50MA ${f2(R.h1ma50)}${harrow}`);
   if(R.adx != null) st.push(`ADX ${R.adx.toFixed(1)}`);
   if(live.at) st.push(`価格 ${new Date(live.at).toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"})}時点`);
   $("rStats").innerHTML = st.map(t=>`<span>${esc(t)}</span>`).join("");
@@ -1072,7 +1111,7 @@ function render(){
   const push = (name, v) => { if(v!=null && isFinite(v)) lv.push({name, v}); };
   push("前日高値", R.prev?.h); push("前日安値", R.prev?.l); push("前日終値", R.prev?.c);
   push("ピボット", P.pivot.P); push("R1", P.pivot.R1); push("R2", P.pivot.R2); push("S1", P.pivot.S1); push("S2", P.pivot.S2);
-  push("20日線", R.ma20); push("200日線", R.ma200);
+  push("20日線", R.ma20); push("50日線", R.ma50); push("200日線", R.ma200); push("1時間足50MA", R.h1ma50);
   if(R.bb){ push("ボリンジャー+2σ", R.bb.up); push("ボリンジャー−2σ", R.bb.lo); }
   push("本日高値", P.today.h); push("本日安値", P.today.l);
   const iv = parseFloat($("rIntv").value); if(isFinite(iv)) push("介入警戒ライン", iv);
